@@ -16,6 +16,18 @@ UPGRADE_DATE = ""          # Optional "DD/MM/YYYY" (e.g. "15/06/2018") -> CoPlt 
 CUTOFF_DATE = ""           # Optional "DD/MM/YYYY" to split rows after this date into a 2nd crosscheck tab
 INCLUDE_SIMS = True        # True = include sim sessions with default duration in Column R
 DEFAULT_SIM_TIME = "04:00" # Default duration assigned to simulator duty codes
+
+# Filtering safeguards (recommended True for UK CAA / EASA Part-FCL compliance)
+EXCLUDE_SUPERNUMERARY = True  # Excludes 's'-prefixed jumpseat observation sectors (keeps 'u' line training)
+EXCLUDE_BASE_TRAINING = True  # Excludes base training circuit blocks (e.g. flt 8041 or Dep == Arr circuits)
+
+# Optional: Pre-airline / Flight School carried-forward totals ("HH:MM", leave "00:00" if none)
+PREVIOUS_DATE = ""         # e.g. "01/06/11" (leave blank to leave Date cell empty)
+PREVIOUS_TOTAL = "00:00"   # e.g. "212:36"
+PREVIOUS_PIC = "00:00"     # e.g. "100:12"
+PREVIOUS_COPLT = "00:00"   # e.g. "62:06"
+PREVIOUS_INSTR = "00:00"   # e.g. "00:00" (or Dual/Instr if tracked in that column)
+PREVIOUS_SIM = "00:00"     # e.g. "00:00"
 # ==============================================================================
 
 BASE_COLS = [
@@ -31,21 +43,19 @@ SIM_CODES = {
     "OPC", "OPCV", "LIPC", "LPCA", "LPCB", "FBS"
 }
 
-# Standard easyJet Airbus family lookup by registration prefix (fallbacks to blank if unknown)
+BASE_TRAINING_FLIGHTS = {"8041"}
+
+
 def infer_actype(reg: str) -> str:
     r = reg.upper().strip()
     if not r:
         return ""
-    # easyJet A321neo (G-UZM* / OE-IS* etc. - common UK/EU blocks)
     if r.startswith(("G-UZMA", "G-UZMB", "G-UZMC", "G-UZMD", "G-UZME", "G-UZMF")):
         return "321"
-    # easyJet A320ceo & A320neo blocks
     if r.startswith(("G-UZ", "OE-I", "HB-JX", "HB-JY", "G-EZT", "G-EZU", "G-EZW")):
         return "320"
-    # Specific A320ceo exceptions inside G-EZO* / G-EZR*
     if r.startswith(("G-EZR", "G-EZO")):
         return "320"
-    # Classic easyJet A319 blocks (G-EZAA..G-EZIZ, G-EJAR, G-EJJB, OE-L*, HB-J*)
     if r.startswith(("G-EZ", "G-EJ", "OE-L", "HB-J")):
         return "319"
     return ""
@@ -69,17 +79,48 @@ def fmt_hhmm(mins: int) -> str:
     return f"{hrs:02d}:{m:02d}"
 
 
+def hhmm_to_mins(val: str) -> int:
+    if isinstance(val, str) and ":" in val:
+        h, m = map(int, val.strip().split(":"))
+        return h * 60 + m
+    return 0
+
+
 def sum_hhmm(series) -> str:
-    total_m = 0
-    for val in series:
-        if isinstance(val, str) and ":" in val:
-            h, m = map(int, val.split(":"))
-            total_m += h * 60 + m
-    return fmt_hhmm(total_m)
+    return fmt_hhmm(sum(hhmm_to_mins(v) for v in series))
 
 
 def parse_pdf_dt(d_str: str, t_str: str) -> datetime:
     return datetime.strptime(f"{d_str} {t_str}", "%d-%m-%Y %I:%M:%p")
+
+
+def build_previous_row():
+    prev_vals = [PREVIOUS_TOTAL, PREVIOUS_PIC, PREVIOUS_COPLT, PREVIOUS_INSTR, PREVIOUS_SIM]
+    if not any(hhmm_to_mins(v) > 0 for v in prev_vals):
+        return None
+    return {
+        "Date": PREVIOUS_DATE,
+        "Flight": "PREVIOUS",
+        "DepPlace": "",
+        "DepTime": "",
+        "ArrPlace": "",
+        "ArrTime": "",
+        "ACType": "",
+        "Reg": "",
+        "FltTime": PREVIOUS_TOTAL if hhmm_to_mins(PREVIOUS_TOTAL) > 0 else "",
+        "PicName": "Previous Experience / Flight School",
+        "PIC": PREVIOUS_PIC if hhmm_to_mins(PREVIOUS_PIC) > 0 else "",
+        "CoPlt": PREVIOUS_COPLT if hhmm_to_mins(PREVIOUS_COPLT) > 0 else "",
+        "Instr": PREVIOUS_INSTR if hhmm_to_mins(PREVIOUS_INSTR) > 0 else "",
+        "SimTime": PREVIOUS_SIM if hhmm_to_mins(PREVIOUS_SIM) > 0 else "",
+        "SimType": "",
+        "Takeoff": "",
+        "Touchdown": "",
+        "STD": "",
+        "STA": "",
+        "DutyCode": "",
+        "Source": "Carried Forward",
+    }
 
 
 def main():
@@ -87,7 +128,6 @@ def main():
     print(f"Reading '{pdf_path}'...")
     reader = pypdf.PdfReader(pdf_path)
 
-    # Normalize whitespace across all pages and stitch wrapped tokens
     full_chunks = []
     for page in reader.pages:
         txt = page.extract_text() or ""
@@ -102,7 +142,6 @@ def main():
 
     dt_re = re.compile(r"\b(\d{2}-\d{2}-\d{4})\s+(\d{2}:\d{2}:[AP]M)\b")
     age_re = re.compile(r"Roster Data [<>] 18 Months Old")
-    # Matches: AIMS_PostT3 <CrewID> <Crew Name...> [Optional DutyCode] <DD-MM-YYYY>
     prefix_re = re.compile(
         r"^AIMS_PostT3\s+(\d+)\s+([A-Z\s\-']+?)\s+(?:([A-Z0-9/]{2,6})\s+)?(\d{2}-\d{2}-\d{4})$"
     )
@@ -113,8 +152,14 @@ def main():
     detected_crew = ""
     raw_block_count = 0
     excluded_ground = 0
+    excluded_supernumerary = 0
+    excluded_base_training = 0
     main_rows = []
     cross_rows = []
+
+    prev_row = build_previous_row()
+    if prev_row:
+        main_rows.append(prev_row)
 
     for part in parts:
         if not part.startswith("AIMS_PostT3"):
@@ -136,11 +181,9 @@ def main():
         op_dt = datetime.strptime(op_date_str, "%d-%m-%Y")
 
         if not detected_crew:
-            # Rejoin single-letter line-wrap splits in crew names (e.g. "SIMPSO N LUKE" -> "SIMPSON LUKE")
             cleaned_name = re.sub(r"\b([A-Z]{2,})\s+([A-Z])\b", r"\1\2", crew_name.strip())
             detected_crew = f"{cleaned_name} ({crew_id})"
 
-        # Determine whether flight hours go into PIC or CoPlt
         if upgrade_dt:
             role_col = "PIC" if op_dt >= upgrade_dt else "CoPlt"
         else:
@@ -155,11 +198,35 @@ def main():
 
             dep = hdr_tokens[0] if len(hdr_tokens) >= 1 else ""
             arr = hdr_tokens[1] if len(hdr_tokens) >= 2 else ""
-            reg = hdr_tokens[2] if len(hdr_tokens) == 4 else ""
-            flt = hdr_tokens[3] if len(hdr_tokens) == 4 else (hdr_tokens[2] if len(hdr_tokens) == 3 else "")
 
-            # Operating flight (6 timestamps) or Return-to-Stand flight (4 timestamps: STD, STA, ATD, ATA)
+            # Rejoin split prefix + flight number if AIMS separated them (e.g. ["LGW", "ZRH", "s", "5113"])
+            tail = hdr_tokens[2:]
+            if len(tail) >= 2 and re.fullmatch(r"[A-Za-z]", tail[-2]) and re.fullmatch(r"\d+[A-Za-z]?", tail[-1]):
+                tail = tail[:-2] + [tail[-2] + tail[-1]]
+
+            reg = tail[0] if len(tail) == 2 else ""
+            raw_flt = tail[1] if len(tail) == 2 else (tail[0] if len(tail) == 1 else "")
+
+            # Check for AIMS flight prefixes ('s' = supernumerary jumpseat, 'u' = under line training)
+            m_flt = re.fullmatch(r"([A-Za-z])?(\d+[A-Za-z]?)", raw_flt)
+            flt_prefix = m_flt.group(1).lower() if (m_flt and m_flt.group(1)) else ""
+            flt_clean = m_flt.group(2) if m_flt else raw_flt
+
             if len(dts) in (4, 6):
+                # Exclude supernumerary jumpseat observation sectors
+                if EXCLUDE_SUPERNUMERARY and flt_prefix == "s":
+                    excluded_supernumerary += 1
+                    continue
+
+                # Exclude base training circuit blocks (e.g. flight 8041 or same-airfield airborne circuits)
+                is_base_training = (
+                    flt_clean in BASE_TRAINING_FLIGHTS
+                    or (dep and dep == arr and len(dts) == 6)
+                )
+                if EXCLUDE_BASE_TRAINING and is_base_training:
+                    excluded_base_training += 1
+                    continue
+
                 std, sta, atd = dts[0], dts[1], dts[2]
                 takeoff = dts[3] if len(dts) == 6 else None
                 touchdown = dts[4] if len(dts) == 6 else None
@@ -170,9 +237,13 @@ def main():
                     mins += 24 * 60
                 dur = fmt_hhmm(mins)
 
+                source_label = "Return-to-Stand" if len(dts) == 4 else (
+                    "Line Training" if flt_prefix == "u" else "Operating Sector"
+                )
+
                 row = {
                     "Date": op_dt.strftime("%d/%m/%y"),
-                    "Flight": int(flt) if flt.isdigit() else flt,
+                    "Flight": int(flt_clean) if flt_clean.isdigit() else flt_clean,
                     "DepPlace": dep,
                     "DepTime": atd.strftime("%H:%M"),
                     "ArrPlace": arr,
@@ -180,7 +251,7 @@ def main():
                     "ACType": infer_actype(reg),
                     "Reg": reg,
                     "FltTime": dur,
-                    "PicName": "",  # Not present in AIMS roster history PDF
+                    "PicName": "",
                     "PIC": dur if role_col == "PIC" else "",
                     "CoPlt": dur if role_col == "CoPlt" else "",
                     "SimTime": "",
@@ -190,10 +261,9 @@ def main():
                     "STD": std.strftime("%H:%M"),
                     "STA": sta.strftime("%H:%M"),
                     "DutyCode": "",
-                    "Source": "Return-to-Stand" if len(dts) == 4 else "Operating Sector",
+                    "Source": source_label,
                 }
             else:
-                # Ground / surface positioning sector (STD/STA only, no ATD/ATA or aircraft reg)
                 excluded_ground += 1
                 continue
 
@@ -211,7 +281,7 @@ def main():
                 "PicName": "",
                 "PIC": "",
                 "CoPlt": "",
-                "SimTime": DEFAULT_SIM_TIME,  # Column R (18th column)
+                "SimTime": DEFAULT_SIM_TIME,
                 "SimType": duty_code,
                 "Takeoff": "",
                 "Touchdown": "",
@@ -220,6 +290,10 @@ def main():
                 "DutyCode": duty_code,
                 "Source": "Simulator",
             }
+        else:
+            # Non-sim ground duties (e.g. ASEC, SBY, TRG)
+            excluded_ground += 1
+            continue
 
         if row:
             if cutoff_dt and op_dt >= cutoff_dt:
@@ -248,8 +322,10 @@ def main():
             cross_df.to_excel(writer, sheet_name="Crossover_Check", index=False)
 
     print(f"\nPilot Detected : {detected_crew}")
-    print(f"AIMS Blocks    : {raw_block_count} (Ground positioning excluded: {excluded_ground})")
+    print(f"AIMS Blocks    : {raw_block_count}")
+    print(f"Excluded       : Ground/Non-Sim: {excluded_ground} | Supernumerary: {excluded_supernumerary} | Base Training: {excluded_base_training}")
     print(f"Extracted Rows : {len(main_df)} (Flights: {sum(main_df['FltTime'] != '')}, Sims: {sum(main_df['SimTime'] != '')})")
+    print(f"Total FltTime  : {sum_hhmm(main_df['FltTime'])}")
     print(f"PIC Total      : {sum_hhmm(main_df['PIC'])}")
     print(f"CoPlt Total    : {sum_hhmm(main_df['CoPlt'])}")
     print(f"SimTime Total  : {sum_hhmm(main_df['SimTime'])}")
