@@ -5,7 +5,7 @@ Quick Setup Instructions
 
 Install Python from python.org (tick "Add python.exe to PATH" during setup).
 
-Open a terminal from the folder which contains the aims_to_logbook.py file you downloaded and your airline RosterHistory_....pdf, and run the below code once:
+Open a terminal from a folder which contains both the 'aims_to_logbook.py' file you downloaded (from here) and your airline provided 'RosterHistory_....pdf', and run the below code once:
 
 py -m pip install pypdf odfpy pandas openpyxl
 
